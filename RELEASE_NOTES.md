@@ -6,6 +6,42 @@ All versions from v6 onward share the same EEPROM field layout, and every change
 
 ---
 
+## v37 — A faster bus for v5 walls
+
+A v5 board can now run the bus faster than 9600 baud, up to 115200, switched at runtime with a new command, `B`. A wall stays at 9600 until it is switched, so on any wall that isn't switched nothing changes except one field at the end of `Q`. A v4 board stays at 9600: its software serial port can't go faster, so a wall with any v4 module stays at 9600 too.
+
+**The `B` command**
+- **`m<id>B`** reports the rate in use; **`m<id>B<rate>`** answers at the old rate, then switches; **`m*B<rate>`** switches every module, without a reply. Rates: 9600, 19200, 38400, 57600, 115200. A v4 always answers 9600; firmware before v37 doesn't answer, which also means 9600.
+- **A new rate is on trial for 10 s.** The first frame for the module at the new rate confirms it and saves it in EEPROM (`0xCE`, which `F` and a restore leave alone). Without one, the module goes back to its old rate.
+- **2 s of another rate bring a module back to 9600.** A module hearing nothing but traffic at another rate for 2 s (framing errors and no clean line) switches to 9600 and saves it. A gateway that loses track of the wall talks at 9600 for a few seconds, and the whole wall is back at 9600. Short exchanges at another rate change nothing.
+- **Broadcast reply slots scale with the rate.** At 115200, `v` slots are 45 ms instead of 100 and `A` slots 177 ms instead of 700: a full `m*A` sweep in about 45 s instead of 3 minutes. At 9600 the slots are unchanged.
+- **The bootloader stays at 9600.** A bus update sends `U` at the wall's rate and the rest at 9600; afterwards the wall needs switching again (BUS-UPDATE.md, step 8).
+
+**Replies**
+- **`Q` appends `:<busRate>`**, the rate in use in baud. Older controllers ignore it.
+- **`B` replies `m<id>B:<rate>`.** Every other reply is unchanged.
+
+**Tools**
+- **[`tools/busrate.py`](tools/busrate.py)** switches a wall from a computer with a USB–RS485 adapter, and is the reference procedure for a gateway. `--reset` first brings a wall in an unknown state to 9600.
+- **`tools/busflash.py --baud <rate>`** updates a wall switched to a faster rate.
+
+**Build**
+- Flash: 14,906 of 15,356 bytes on v4 (+157) and 14,686 on v5 (+1,011). RAM: 1,071 and 1,023 bytes. The bootloaders are unchanged.
+
+**Tried on hardware: a 15-module wall of v5 boards, driven by gateway 4.7.0.** The v5 image in this release is the one that ran there.
+- Switch 9600 → 115200: all 15 modules confirmed 0.4 s after the switch frame. `m*A0-15` took 2.5 s from first reply to last at 115200, against 9.9 s at 9600.
+- Trial expiry: after `m<id>B57600` and nothing else, the module answered at 9600 again 10 s later.
+- Recovery: with the gateway at 9600 and the wall at 115200, 4 s of 9600 traffic brought every module to 9600, and the switch took them back.
+- A module away at another rate while the wall switched was fetched after its trial ended; the others stayed at the new rate.
+- A bus update of all 15 at 115200 (`U` at 115200, pages at 9600): every module restarted at its saved 115200.
+- No checksum failures were counted at 115200.
+
+**Found on the way.** The first build changed the rate by switching the USART's transmitter off and on. On the ATtiny1616, clearing `TXEN` turns the TX pin back into an input, and it stays one: a module went mute after its first rate change, hearing and obeying everything but never answering until it was restarted. `setBaud()` now leaves the transmitter on and cycles only the receiver.
+
+**Not tried:** the v4 image on a v4 board (its bus code is unchanged; `B` should answer `9600`), a v5 booting from a cold power-up at a saved fast rate, a module physically disconnected during a switch, and walls of more than 15 modules or with long cable runs.
+
+---
+
 ## v36 — Two driver boards
 
 v36 supports a second module board, the **v5**, whose RS-485 transceiver is on the ATtiny1616's hardware USART instead of bit-banged pins. Each board needs its own firmware, so **from v36 every release has one set of files per board**. On a v4 module nothing else changes: same EEPROM, same timing, and every reply is the same except `v`, which gains one field at the end.
