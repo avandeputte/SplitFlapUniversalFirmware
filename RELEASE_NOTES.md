@@ -6,7 +6,7 @@ All versions from v6 onward share the same EEPROM field layout, and every change
 
 ---
 
-## v37 — A faster bus for v5 walls (not yet released)
+## v37 — A faster bus for v5 walls
 
 A v5 board can now run the bus faster than 9600 baud, up to 115200, switched at runtime with a new command, `B`. A wall stays at 9600 until it is switched, so on any wall that isn't switched nothing changes except one field at the end of `Q`. A v4 board stays at 9600: its software serial port can't go faster, so a wall with any v4 module stays at 9600 too.
 
@@ -26,9 +26,19 @@ A v5 board can now run the bus faster than 9600 baud, up to 115200, switched at 
 - **`tools/busflash.py --baud <rate>`** updates a wall switched to a faster rate.
 
 **Build**
-- Flash: 14,906 of 15,356 bytes on v4 (+157) and 14,682 on v5 (+1,007). RAM: 1,071 and 1,023 bytes. The bootloaders are unchanged.
+- Flash: 14,906 of 15,356 bytes on v4 (+157) and 14,686 on v5 (+1,011). RAM: 1,071 and 1,023 bytes. The bootloaders are unchanged.
 
-**Not yet tried on hardware.** The rate detection was checked against a simulated UART receiver; the firmware has not yet run a switch on a real bus, which needs a USB–RS485 adapter or a gateway that supports `B`.
+**Tried on hardware: a 15-module wall of v5 boards, driven by gateway 4.7.0.** The v5 image in this release is the one that ran there.
+- Switch 9600 → 115200: all 15 modules confirmed 0.4 s after the switch frame. `m*A0-15` took 2.5 s from first reply to last at 115200, against 9.9 s at 9600.
+- Trial expiry: after `m<id>B57600` and nothing else, the module answered at 9600 again 10 s later.
+- Recovery: with the gateway at 9600 and the wall at 115200, 4 s of 9600 traffic brought every module to 9600, and the switch took them back.
+- A module away at another rate while the wall switched was fetched after its trial ended; the others stayed at the new rate.
+- A bus update of all 15 at 115200 (`U` at 115200, pages at 9600): every module restarted at its saved 115200.
+- No checksum failures were counted at 115200.
+
+**Found on the way.** The first build changed the rate by switching the USART's transmitter off and on. On the ATtiny1616, clearing `TXEN` turns the TX pin back into an input, and it stays one: a module went mute after its first rate change, hearing and obeying everything but never answering until it was restarted. `setBaud()` now leaves the transmitter on and cycles only the receiver.
+
+**Not tried:** the v4 image on a v4 board (its bus code is unchanged; `B` should answer `9600`), a v5 booting from a cold power-up at a saved fast rate, a module physically disconnected during a switch, and walls of more than 15 modules or with long cable runs.
 
 ---
 

@@ -967,13 +967,20 @@ public:
   // Change the rate.  Never called mid-transmission (replies are synchronous).
   // Turning the receiver off and on drops a byte half-received at the old rate,
   // and the mismatch detection starts over.
+  // The TRANSMITTER stays on.  Clearing TXEN makes the hardware turn the TX pin
+  // back into an input, and it stays one when TXEN is set again: the first build
+  // cleared it here, and on a real bus a module went mute after its first rate
+  // change -- it still heard and obeyed everything, and never answered again
+  // until it was restarted.  The pin is made an output again as well, so a
+  // caller that did disable the transmitter cannot leave the module that way.
   void setBaud(uint32_t baud) {
     uint16_t b = (uint16_t)((4UL * F_CPU + baud / 2) / baud);   // 64 x f / (16 x baud)
     b += (int32_t)b * (int8_t)SIGROW.OSC20ERR3V / 1024;          // factory oscillator error at 3 V
-    USART0.CTRLB = 0;
+    USART0.CTRLB = USART_TXEN_bm;
     USART0.BAUD = b;
     ferrScore = 0; lineFerr = false; lineBytes = 0;
     USART0.CTRLB = USART_RXEN_bm | USART_TXEN_bm;
+    VPORTA.DIR |= PIN1_bm;
   }
   int available() { return (uint8_t)(busHead - busTail) & 127; }
   int read() {
