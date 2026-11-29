@@ -6,6 +6,32 @@ All versions from v6 onward share the same EEPROM field layout, and every change
 
 ---
 
+## v37 — A faster bus for v5 walls (not yet released)
+
+A v5 board can now run the bus faster than 9600 baud, up to 115200, switched at runtime with a new command, `B`. A wall stays at 9600 until it is switched, so on any wall that isn't switched nothing changes except one field at the end of `Q`. A v4 board stays at 9600: its software serial port can't go faster, so a wall with any v4 module stays at 9600 too.
+
+**The `B` command**
+- **`m<id>B`** reports the rate in use; **`m<id>B<rate>`** answers at the old rate, then switches; **`m*B<rate>`** switches every module, without a reply. Rates: 9600, 19200, 38400, 57600, 115200. A v4 always answers 9600; firmware before v37 doesn't answer, which also means 9600.
+- **A new rate is on trial for 10 s.** The first frame for the module at the new rate confirms it and saves it in EEPROM (`0xCE`, which `F` and a restore leave alone). Without one, the module goes back to its old rate.
+- **2 s of another rate bring a module back to 9600.** A module hearing nothing but traffic at another rate for 2 s (framing errors and no clean line) switches to 9600 and saves it. A gateway that loses track of the wall talks at 9600 for a few seconds, and the whole wall is back at 9600. Short exchanges at another rate change nothing.
+- **Broadcast reply slots scale with the rate.** At 115200, `v` slots are 45 ms instead of 100 and `A` slots 177 ms instead of 700: a full `m*A` sweep in about 45 s instead of 3 minutes. At 9600 the slots are unchanged.
+- **The bootloader stays at 9600.** A bus update sends `U` at the wall's rate and the rest at 9600; afterwards the wall needs switching again (BUS-UPDATE.md, step 8).
+
+**Replies**
+- **`Q` appends `:<busRate>`**, the rate in use in baud. Older controllers ignore it.
+- **`B` replies `m<id>B:<rate>`.** Every other reply is unchanged.
+
+**Tools**
+- **[`tools/busrate.py`](tools/busrate.py)** switches a wall from a computer with a USB–RS485 adapter, and is the reference procedure for a gateway. `--reset` first brings a wall in an unknown state to 9600.
+- **`tools/busflash.py --baud <rate>`** updates a wall switched to a faster rate.
+
+**Build**
+- Flash: 14,906 of 15,356 bytes on v4 (+157) and 14,682 on v5 (+1,007). RAM: 1,071 and 1,023 bytes. The bootloaders are unchanged.
+
+**Not yet tried on hardware.** The rate detection was checked against a simulated UART receiver; the firmware has not yet run a switch on a real bus, which needs a USB–RS485 adapter or a gateway that supports `B`.
+
+---
+
 ## v36 — Two driver boards
 
 v36 supports a second module board, the **v5**, whose RS-485 transceiver is on the ATtiny1616's hardware USART instead of bit-banged pins. Each board needs its own firmware, so **from v36 every release has one set of files per board**. On a v4 module nothing else changes: same EEPROM, same timing, and every reply is the same except `v`, which gains one field at the end.

@@ -15,6 +15,12 @@ the bootloader.
          for their status one by one, so every module must be named.
 --all    send the pages to every named module at once (address 0xFF) instead
          of to each in turn: a whole wall in about 45 s instead of 45 s a module.
+--baud R the rate the wall runs at, if a v5 wall was switched to a faster one
+         with busrate.py (v37+).  The 'U' goes out at that rate; the
+         bootloader always talks at 9600.  The updated modules start again at
+         their saved rate, while the others, after a minute of 9600 on the bus,
+         have dropped back to 9600: bring the wall to one rate afterwards with
+         busrate.py --reset.
 
 Only the named modules go into update mode, so only they take the pages.  If
 any of them is on another board than the image's, nothing is sent: they are
@@ -39,7 +45,7 @@ FIRST_PAGE, LAST_PAGE = 16, 255           # the firmware: 0x0400..0x3FFF
 IMAGE_SIZE = (LAST_PAGE + 1 - FIRST_PAGE) * PAGE
 BOARD_AT = IMAGE_SIZE - 4                 # flash 0x3FFC: the board the image is for (v36+)
 TO_ALL = 0xFF
-BYTE_TIME = 10 / 9600                     # 8N1 at 9600 baud
+BOOTLOADER_RATE = 9600                    # the bootloader's rate, whatever the wall's
 # Quiet time after the last byte of a frame (BUS-UPDATE.md, "Timing"):
 PAGE_GAP = 0.020                          # after P: the module writes and reads back the page
 STATUS_WAIT = 0.25                        # after S: the reply starts ~3 ms later and takes ~90 ms
@@ -65,7 +71,7 @@ class Bus:
         self.rx = b''
         start = time.time()
         self.s.write(line)
-        self.done_at = start + len(line) * BYTE_TIME
+        self.done_at = start + len(line) * 10 / self.s.baudrate    # 8N1
 
     def idle(self, gap):
         """Wait until `gap` seconds after the last byte sent."""
@@ -142,6 +148,7 @@ def main():
     ap.add_argument('image', help='firmware-update-v4.bin or -v5.bin from a release')
     ap.add_argument('--id', type=int, action='append', required=True, help='a module to update')
     ap.add_argument('--all', action='store_true', help='send the pages to all modules at once')
+    ap.add_argument('--baud', type=int, default=9600, help="the wall's rate, for the 'U' (default 9600)")
     args = ap.parse_args()
 
     image = open(args.image, 'rb').read()
@@ -158,9 +165,11 @@ def main():
     # One by one, not m*U: modules left in their firmware ignore the pages, so a
     # module on the other board can never take this image, even with --all.
     print('Into the bootloader:', ', '.join(map(str, ids)))
+    bus.s.baudrate = args.baud
     for mid in ids:
         bus.firmware_frame(f'm{mid}U')
         bus.idle(ENTER_WAIT)
+    bus.s.baudrate = BOOTLOADER_RATE
     wrong = []
     for mid in ids:
         st = status(bus, mid)
@@ -207,6 +216,10 @@ def main():
     if failed:
         sys.exit(f'modules {failed} are still in their bootloader: the image did not check out')
     print('Done: every module started the new firmware.  Check with m<id>v once they have homed.')
+    if args.baud != BOOTLOADER_RATE:
+        print(f'The updated modules are at their saved rate, the others at 9600 by now.  Once they have '
+              f'homed: python3 tools/busrate.py {args.port} {args.baud} --reset ' +
+              ' '.join(f'--id {m}' for m in ids) + ' (plus every other module on the bus)')
 
 
 if __name__ == '__main__':

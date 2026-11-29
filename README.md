@@ -171,6 +171,7 @@ The EEPROM field layout has been compatible since v6. Addresses `0x0A` and `0x0B
 | 0x8C | 1 byte | Hall sensor active level (v30): `0` = active-low, `1` = active-high, `0xFF` = not yet auto-detected |
 | 0x8D | 1 byte | **Flap count** (v31): active number of flaps, `1`–`64`; `0xFF`/out-of-range → default `64` |
 | 0x8E | 64 bytes | **Flap character set** (v31): one byte per flap; `0xFF` in the first byte → use the built-in default set |
+| 0xCE | 1 byte | **Bus rate** (v37, v5 board): `0`–`4` for 9600, 19200, 38400, 57600, 115200; `0xFF`/out-of-range → 9600 |
 
 **Magic byte history** — all values are recognised and migrated to `0x5D` on first boot after upgrade:
 
@@ -480,6 +481,42 @@ There is **no reply**. The command works **direct-addressed**, as a **broadcast*
 
 ---
 
+#### `B` — Bus rate (v37, v5 board)
+
+A v5 board's hardware USART can run the bus faster than 9600 baud. `B` reports the rate a module uses, or switches it.
+
+```
+m<ID>B\n             → m<ID>B:<rate>\n           the rate in use
+m<ID>B<rate>\n       → m<ID>B:<rate>\n, then switches
+m*B<rate>\n          → every module switches; no reply
+```
+
+`<rate>` is one of `9600`, `19200`, `38400`, `57600` or `115200`. The reply goes out at the **old** rate, and gives the rate the module listens at from then on: the new one, or the current one if the rate is not on the list. A **v4 board always answers `9600`** and never changes: its software serial port can't go faster, so a wall with any v4 module stays at 9600. Firmware before v37 doesn't answer `B` at all, which also means 9600.
+
+Every module on a bus must use the same rate, and a wrong rate would leave a module out of reach. Two rules make sure that can't last:
+
+- **A new rate is on trial for 10 s.** The first frame for the module at the new rate (its ID, a broadcast or `X`) confirms it, and only then is it saved in EEPROM. With no such frame, the module goes back to the rate it had. So a module that switched but missed the gateway's next frame, or a gateway that never followed, costs 10 s and nothing else.
+- **Two seconds of another rate bring a module back to 9600.** A module that hears nothing but traffic at another rate for 2 s (framing errors, and no clean line in between) switches to 9600 and saves that. So a gateway that has lost track of the wall talks at 9600 for a few seconds, and every module is back at 9600. A short exchange at another rate, such as a retry for one module, is over before that and changes nothing.
+
+The bootloader always runs at 9600, so a [bus update](#updates-over-the-bus-v35) sends `U` at the wall's rate and the rest at 9600. The modules that took the update start again at their saved rate; the others have dropped to 9600 after a minute of bootloader traffic, so switch the wall again afterwards.
+
+Broadcast replies use slots scaled to the rate: at 115200 a `v` slot is 45 ms instead of 100 ms, and an `A` slot 177 ms instead of 700 ms, so a full `m*A` sweep takes about 45 s instead of 3 minutes. The rate is reported at the end of [`Q`](#q--diagnostics-snapshot), kept by `F` and by a restore, and stored at EEPROM `0xCE`.
+
+**Switching a wall.** [`tools/busrate.py`](tools/busrate.py) does it from a computer with a USB–RS485 adapter, and is the reference for a gateway:
+
+1. Check that every module reports board 5 and v37 or later in `v`.
+2. Send `m*B<rate>` (checksummed), switch to the new rate, and send any broadcast, such as `m*v999` (which no module answers): every module that switched is confirmed.
+3. Ask each module `m<ID>B`. One that doesn't answer is back at the old rate after its 10 s trial (or at 9600): send it `m<ID>B<rate>` there, then `m<ID>B` at the new rate.
+
+Keep the reels still while switching: a module busy turning parses the switch late and can miss the frame that confirms it.
+
+```
+python3 tools/busrate.py /dev/cu.usbserial-XXXX 115200 --id 3 --id 4 --id 5
+python3 tools/busrate.py /dev/cu.usbserial-XXXX 115200 --reset --id 3 --id 4 --id 5   # wall in an unknown state
+```
+
+---
+
 ### Diagnostic Commands
 
 #### `d` — Dump EEPROM
@@ -548,7 +585,7 @@ m*v\n         → every provisioned module replies in sequence, each in its own 
 m*v0-49\n     → only IDs 0–49 reply (poll the bus in retryable batches)
 ```
 
-> On a broadcast `m*v`, each module delays its reply by a fixed lead-in plus `(moduleId − rangeLo) × 100 ms` before asserting the bus, so replies arrive as a clean, collision-free sequence. The optional `<lo>-<hi>` range lets a controller poll a large bus in batches and re-issue only the ranges that come back incomplete — far more reliable at scale than one all-or-nothing sweep. A plain `m*v` is equivalent to `m*v0-254`.
+> On a broadcast `m*v`, each module delays its reply by a fixed lead-in plus `(moduleId − rangeLo) × 100 ms` (at 9600 baud; shorter at a [faster rate](#b--bus-rate-v37-v5-board)) before asserting the bus, so replies arrive as a clean, collision-free sequence. The optional `<lo>-<hi>` range lets a controller poll a large bus in batches and re-issue only the ranges that come back incomplete — far more reliable at scale than one all-or-nothing sweep. A plain `m*v` is equivalent to `m*v0-254`.
 
 **Broadcast slot timing in detail** (`m*v` and `m*A`):
 
@@ -616,7 +653,7 @@ Returns an instantaneous module health snapshot. **No motor movement**, so it is
 
 **Response format:**
 ```
-m<ID>Q:<resetCause>:<bootCount>:<vcc_mV>:<eepromOk>:<curIndex>:<rxOverflows>:<bcastSent>:<bcastLate>:<crcErrors>:<blVersion>\n
+m<ID>Q:<resetCause>:<bootCount>:<vcc_mV>:<eepromOk>:<curIndex>:<rxOverflows>:<bcastSent>:<bcastLate>:<crcErrors>:<blVersion>:<busRate>\n
 ```
 
 | Field | Meaning |
@@ -631,12 +668,13 @@ m<ID>Q:<resetCause>:<bootCount>:<vcc_mV>:<eepromOk>:<curIndex>:<rxOverflows>:<bc
 | `bcastLate` | (v33) How many of those went out after their slot because the bus was busy (carrier sense), a frame was still arriving, or the module itself was busy |
 | `crcErrors` | (v33) [Checksummed](#checksums-optional-v33) frames for this module (its ID, a broadcast, or `X`) that were dropped because the checksum was malformed or didn't match, or the frame was too long |
 | `blVersion` | (v35) The version of the [bootloader](BUS-UPDATE.md) that takes updates over the bus; `0` if the module has none |
+| `busRate` | (v37) The [bus rate](#b--bus-rate-v37-v5-board) in use, in baud: `9600` unless a v5 wall was switched |
 
 The four v33 counters live in RAM, restart from 0 at every boot and wrap at 65535, so compare successive readings rather than absolute values. Older controllers ignore them.
 
 **Example response:**
 ```
-m38Q:1:2:4980:1:0:0:12:0:0:1\n
+m38Q:1:2:4980:1:0:0:12:0:0:1:9600\n
 ```
 
 > Watch for a non-zero watchdog (`0x08`) or brown-out (`0x02`) reset bit, a supply voltage sagging below your design target under load, `eepromOk = 0`, or a `bootCount` that keeps climbing between polls. An idle module reads its receive buffer as fast as the bus can fill it, so `rxOverflows` should only move while the module is busy; `bcastSent` running ahead of the replies the controller heard points at collisions or wiring rather than at the module.
@@ -1023,6 +1061,8 @@ With PlatformIO: run `pio run -t fuses` **once per chip** (the equivalent of the
 | v8 or v9 | `0x5E` | Fields loaded, magic rewritten to `0x5D` |
 | Blank chip | `0xFF` | Full default init, ID set to 255 |
 
+> **Upgrading to v37:** just update, with the file for each module's board; same fuses, same EEPROM layout, and every reply unchanged except `Q`, which gains the bus rate at the end. Nothing changes until a v5 wall is switched to a faster rate with [`B`](#b--bus-rate-v37-v5-board).
+
 > **Upgrading to v36:** v4 modules just update, over the bus or UPDI, with the `-v4` files: same fuses, same EEPROM layout, and every reply unchanged except `v`, which gains the board at the end. **Pick the image for each module's board**: a release now has one per board ([Driver boards](#driver-boards-v36)). The web flasher picks by itself; over the bus, a wall with both boards takes one update per image, and the gateway (4.3.0 and later) leaves the other board's modules alone.
 
 > **Upgrading to v35:** one last flash over UPDI per module installs the bootloader, and with it the fuse `BOOTEND = 0x04` that reserves its 1 KB. The [web flasher](https://avandeputte.github.io/SplitFlapUniversalFirmware/) sets the fuse by itself. With PlatformIO, run `pio run -t fuses` once more; with avrdude, see [FLASHING.md](FLASHING.md). Every later update can then go [over the bus](#updates-over-the-bus-v35). Same EEPROM layout, and every reply is unchanged except `Q`, which gains the bootloader version at the end and now reports the real reset cause. Going back to v35 or older over UPDI needs `BOOTEND = 0x00` again; the web flasher does that by itself too.
@@ -1039,4 +1079,4 @@ With PlatformIO: run `pio run -t fuses` **once per chip** (the equivalent of the
 
 ### Updates over the bus (v35+)
 
-A module with v35 or later carries a bootloader, so its firmware can be replaced over the RS-485 bus, with the release's `firmware-update-v4.bin` or `firmware-update-v5.bin` for its board. The gateway sends `m*U` to put every module into update mode, broadcasts the new image page by page, checks each module, and starts the new firmware: a whole wall in under a minute, with nothing unplugged. An update that stops part way leaves a module waiting in update mode for the image, never running half of it, and the module's EEPROM is never touched. [BUS-UPDATE.md](BUS-UPDATE.md) has the protocol and the procedure; [`tools/busflash.py`](tools/busflash.py) does the same from a computer with a USB–RS485 adapter.
+A module with v35 or later carries a bootloader, so its firmware can be replaced over the RS-485 bus, with the release's `firmware-update-v4.bin` or `firmware-update-v5.bin` for its board. The gateway sends `m*U` to put every module into update mode, broadcasts the new image page by page, checks each module, and starts the new firmware: a whole wall in under a minute, with nothing unplugged. An update that stops part way leaves a module waiting in update mode for the image, never running half of it, and the module's EEPROM is never touched. The bootloader always talks at 9600, even on a v5 wall switched to a [faster rate](#b--bus-rate-v37-v5-board). [BUS-UPDATE.md](BUS-UPDATE.md) has the protocol and the procedure; [`tools/busflash.py`](tools/busflash.py) does the same from a computer with a USB–RS485 adapter.

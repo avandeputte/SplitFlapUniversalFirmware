@@ -86,6 +86,17 @@ On the v5 the firmware's `rs485` is a small `UsartBus` class instead of Software
 
 So far the v5 build has started, and sent on the bus, on v5 modules; its receiving has not been tried yet.
 
+### The bus rate (v37)
+
+On a v5 the rate is a runtime setting, `B`, instead of a constant: 9600 (the default) up to 115200, from the table `BUS_RATES`. A v4 has a one-entry table, so the same code answers `9600` and never changes. The hard part is not changing the USART's baud register (`UsartBus::setBaud()`); it is that a module at a rate the gateway is not using can never hear the command that would fix it. Two mechanisms close that:
+
+- **Trial, then save.** A new rate starts on trial (`busTrial`, 10 s). The parser's address check (state 1) calls `busRateConfirm()` for every frame that is for this module, and the first one at the new rate saves it to EEPROM (`0xCE`). `busRateWatch()`, run from `loop()` after the received bytes, ends an unconfirmed trial by going back to the saved rate.
+- **Drop back to 9600.** The receive interrupt scores framing errors (+4 each, −1 per clean byte, capped at 255) and flags a *clean line*: 3 or more bytes ending in a terminator with no framing error among them. `busRateWatch()` drops to 9600, and saves it, once framing errors have been arriving for 2 s with no clean line since the first, the latest within 0.5 s, and the score at 128 or more. Not counted while the module itself transmits.
+
+Why those conditions: on a simulated receiver fed typical gateway traffic, a module at any faster rate listening to 9600 sees framing errors on 30–100% of the bytes it decodes and never a clean line, and its score reaches 128 within about 30–200 bytes. A collision between two replies at the right rate also produces framing errors, but the frames around it are clean, which restarts the 2 s. A short exchange at another rate (a gateway retrying one module) ends before the 2 s. Consecutive framing errors alone would not do: only 115200 against 9600 gives an unbroken run; other pairs mix in bytes that decode cleanly.
+
+The bootloader stays at 9600 (it has 2 bytes to spare), so after `U` the gateway switches to 9600. The broadcast reply slots shrink with the rate (`busSlotMs()`): the frame part scales, a fixed margin (40 ms for `v`, 130 ms for `A`) stays, and at 9600 they are exactly the old 100 and 700 ms.
+
 ### Checksummed frames
 
 The checksum is a layer in front of the parser, not a feature inside it. Many commands act before their frame has ended:
@@ -119,7 +130,7 @@ Because the bus is shared half-duplex, a module asserts DE (drive enable), trans
 now + REPLY_LEADIN_MS + (moduleId − rangeLo) × slotWidth
 ```
 
-and waits for its slot before transmitting. The slot width depends on the reply size — short version replies (`v`) use a 100 ms slot, large combined dumps (`A`) use a 700 ms slot. The optional ID range on a broadcast query (`m*v0-49`) lets a controller poll a large bus in batches and re-issue only the ranges that came back incomplete, which is far more robust at scale than one all-or-nothing sweep. A runtime variable records which reply type a staggered broadcast should produce, so the shared scheduling state can serve either kind.
+and waits for its slot before transmitting. The slot width depends on the reply size — short version replies (`v`) use a 100 ms slot, large combined dumps (`A`) use a 700 ms slot, both at 9600 baud and shorter at a faster rate (v37, see *The bus rate*). The optional ID range on a broadcast query (`m*v0-49`) lets a controller poll a large bus in batches and re-issue only the ranges that came back incomplete, which is far more robust at scale than one all-or-nothing sweep. A runtime variable records which reply type a staggered broadcast should produce, so the shared scheduling state can serve either kind.
 
 The deferred reply is **non-blocking**: the module records *when* it should answer and continues running its loop, rather than busy-waiting, so it stays responsive.
 
@@ -148,6 +159,7 @@ Calibration and identity live in EEPROM so they survive power cycles and (with t
 | 0x8C | 1 | Hall sensor active level (v30): `0`/`1`, `0xFF` = not yet auto-detected |
 | 0x8D | 1 | Flap count (v31): `1`–`64`, `0xFF`/out-of-range = default 64 |
 | 0x8E | 64 | Flap character set (v31): one byte per flap, `0xFF` in byte 0 = use the PROGMEM default |
+| 0xCE | 1 | Bus rate (v37): index into `BUS_RATES`, `0xFF`/out-of-range = 9600; kept by `F` and a restore |
 
 This layout has been stable since v6. The boot-counter and scratch bytes at `0x0A`/`0x0B` were reserved padding in the original layout and were put to use without moving any existing field; the Hall-polarity byte (`0x8C`, v30) and the flap-set fields (`0x8D`–`0xCD`, v31) sit in the previously-unused tail past the flap map. Only the magic byte has varied between firmware generations, and all known values are migrated automatically on first boot. A field a module has never written reads back as `0xFF`/`0xFFFF` and falls back to its compile-time default, so modules flashed from older firmware degrade gracefully (e.g. a pre-v31 module simply uses the default 64-flap set until the `N` command configures it).
 

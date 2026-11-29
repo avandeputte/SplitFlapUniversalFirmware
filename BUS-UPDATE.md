@@ -80,7 +80,7 @@ Example: the gateway sends `#1B53` followed by the CRC of `1B 53` and `\n`. Modu
 
 ## Timing
 
-The bus runs at 9600 baud, 8N1, as for the firmware. While a module writes a page, or works out a CRC, it does not listen, and anything sent in that time is lost. So the sender leaves a gap after each frame, counted from the frame's last byte.
+The bootloader talks at 9600 baud, 8N1, always. A v5 wall switched to a faster rate with the firmware's `B` command (v37) still updates at 9600: send `U` at the wall's rate, then switch to 9600 for everything else. While a module writes a page, or works out a CRC, it does not listen, and anything sent in that time is lost. So the sender leaves a gap after each frame, counted from the frame's last byte.
 
 | After | Wait at least | Why |
 |---|---|---|
@@ -102,6 +102,7 @@ A page frame is 144 characters, so the 240 pages take about 40 seconds with thei
 5. **Check each module.** `S` to each one. Its image CRC must be the image's, and its page bits must all be set for 16–255. Resend any missing pages, to `FF` or to that module only, then ask again.
 6. **Go.** Send `G`, to `FF` or to each module. A module that has every page checks the image and restarts into the new firmware. A module with pages missing stays in update mode, with flag bit 0 set.
 7. **Confirm the new firmware.** Once the modules have homed, `m<id>v` should give the new version. A module that still answers `S` is still in its bootloader, and its status says why.
+8. **On a wall at a faster rate (v37):** the updated modules start again at their saved rate. Any module that stayed in its firmware heard over 2 s of 9600 during the update and has dropped to 9600 (README → `B`). Once the modules have homed, bring the wall to one rate again: talk at 9600 for a few seconds, which brings every module to 9600, then switch it (`tools/busrate.py --reset`).
 
 To leave update mode without changing anything, send `G` before any `P`. After the first `P`, the old firmware is no longer valid, so the module waits until a complete image arrives.
 
@@ -125,6 +126,6 @@ pip install pyserial
 python3 tools/busflash.py /dev/cu.usbserial-XXXX firmware-update-v4.bin --all --id 3 --id 4 --id 5
 ```
 
-`--id` names each module to update. `--all` sends the pages once, to every named module at once; without it, each module gets its own copy in turn. It reads the board from the image and from each module's bootloader status, and stops before sending a page if any named module is on the other board.
+`--id` names each module to update. `--all` sends the pages once, to every named module at once; without it, each module gets its own copy in turn. It reads the board from the image and from each module's bootloader status, and stops before sending a page if any named module is on the other board. On a v5 wall switched to a faster rate, add `--baud <rate>`: the `U` goes out at that rate, and the tool says how to bring the wall back to one rate afterwards.
 
 **Not yet tried on a v5 board.** On the v5 modules flashed so far over UPDI, the firmware starts, and it sends on the bus. Its receiving, and an update over the bus, have not been tried on one yet.

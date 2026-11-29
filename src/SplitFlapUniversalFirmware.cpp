@@ -1,5 +1,5 @@
 // ==============================================================================
-// Split-Flap Universal Firmware — v36
+// Split-Flap Universal Firmware — v37
 // ==============================================================================
 // Each module controls one character cell driven by a 28BYJ-48 stepper motor.
 // A Hall effect sensor detects a magnet on the reel to find the home position.
@@ -88,7 +88,7 @@
 //            auto-detected on first boot and at every calibrate, so this is only
 //            needed after re-mounting a magnet without a full recalibration.
 //  Q         Diagnostics snapshot (DIRECT-ADDRESSED ONLY, no motor movement):
-//              m<id>Q:<resetCause>:<bootCount>:<vcc_mV>:<eepromOk>:<curIndex>:<rxOverflows>:<bcastSent>:<bcastLate>:<crcErrors>:<blVersion>\n
+//              m<id>Q:<resetCause>:<bootCount>:<vcc_mV>:<eepromOk>:<curIndex>:<rxOverflows>:<bcastSent>:<bcastLate>:<crcErrors>:<blVersion>:<busRate>\n
 //            resetCause = raw RSTFR bits from last reset (0x01 power-on,
 //            0x02 brown-out, 0x04 external, 0x08 watchdog, 0x10 software);
 //            bootCount = boots since counter reset (wraps 255); vcc_mV =
@@ -102,6 +102,7 @@
 //            for this module dropped because the checksum failed (see
 //            CHECKSUMS).  Appended in v35: blVersion = the version of the
 //            bootloader that takes updates over the bus (BUS-UPDATE.md).
+//            Appended in v37: busRate = the bus rate in use, in baud (see 'B').
 //            (Before v35 resetCause always read 0: megaTinyCore's startup
 //            clears RSTFR before setup() runs.  It is right from v35 on.)
 //  M[<n>]    Mechanical self-test (DIRECT-ADDRESSED ONLY, drives the motor):
@@ -194,6 +195,24 @@
 //            CHECKSUMS): a plain 'U' is ignored, so line noise can never take a
 //            module off line.  m*U takes every module.  No reply: from then on
 //            the bootloader answers, in its own protocol.
+//  B[<rate>] Bus rate (v37).  A v5 board can run the bus faster than 9600 baud:
+//              m<id>B          → replies m<id>B:<rate>  (the rate in use)
+//              m<id>B<rate>    → replies m<id>B:<rate>, then switches
+//              m*B<rate>       → every module switches; no reply
+//            <rate> is one of 9600, 19200, 38400, 57600, 115200.  The reply
+//            goes out at the OLD rate and gives the rate the module will be
+//            listening at: the new one, or the current one if the rate is not
+//            on the list or the board is a v4 (always 9600).  Firmware before
+//            v37 does not answer at all, which also means 9600.
+//            A new rate is on TRIAL for BUS_TRIAL_MS (10 s): the first frame
+//            for this module at the new rate (its ID, a broadcast, or X)
+//            confirms it and saves it in EEPROM; with none, the module goes
+//            back to the rate it had.  A module that hears nothing but traffic
+//            at another rate for FERR_SUSTAIN_MS (2 s: framing errors, and no
+//            clean line) drops back to 9600 and saves that, so a module never
+//            stays out of reach, and 2 s of talk at 9600 brings a whole wall
+//            back to 9600.  The bootloader always runs at 9600.  Replies to
+//            broadcasts use slots scaled to the rate (busSlotMs()).
 //
 // Provisioning commands (address mX, all modules respond):
 //  mXH<sn>         Home by serial number
@@ -241,6 +260,7 @@
 //  0x8C    1   Hall sensor active level (0=LOW,1=HIGH,0xFF=undetected; auto)
 //  0x8D    1   Flap count (1..64; 0xFF/out-of-range = default 64)  [v31]
 //  0x8E   64   Flap char set (0xFF in first byte = default set)    [v31]
+//  0xCE    1   Bus rate, index into BUS_RATES (0xFF/out of range = 9600)  [v37]
 //
 // v31 added the two flap-set fields in previously-unused EEPROM (0x8D onward);
 // no v6-era field moved, so the layout stays backward-compatible.
@@ -493,6 +513,10 @@ void restoreEepromFromPayload(const char *payload);
 long parseDecimal(const char *p, const char **end);
 void enterBootloader();
 uint8_t bootloaderVersion();
+unsigned long busSlotMs(unsigned long at9600, unsigned long margin);
+void busRateCommand(long want);
+void busRateConfirm();
+void busRateWatch();
 void applyStep(const uint8_t *step);
 void advance(int steps);
 void releaseMotor();
@@ -520,7 +544,7 @@ void gotoRawStep(long target);
 
 // ── Firmware version ──────────────────────────────────────────────────────────
 // Returned by the 'v', 'A', and mXA commands.  Bump when you change behaviour.
-const char FIRMWARE_VERSION[] = "36";
+const char FIRMWARE_VERSION[] = "37";
 
 // ── Pin assignments ───────────────────────────────────────────────────────────
 // Two driver boards, one build each (SF_BOARD, from platformio.ini).  They differ
@@ -584,6 +608,35 @@ const unsigned long REPLY_DIRECT_MS   =  30UL;
 const unsigned long REPLY_SLOT_MS     = 100UL;
 const unsigned long REPLY_ALL_SLOT_MS = 700UL;
 const unsigned long REPLY_LEADIN_MS   =  30UL;
+// Faster than 9600 (v5, see 'B'), the frame part of each slot shrinks with the
+// rate and these margins stay: slot = margin + (slot at 9600 - margin) x 9600 /
+// rate.  At 115200 a 'v' slot is 45 ms and an 'A' slot 177 ms.  At 9600 the
+// slots are exactly the ones above.
+const unsigned long REPLY_SLOT_MARGIN_MS     =  40UL;
+const unsigned long REPLY_ALL_SLOT_MARGIN_MS = 130UL;
+
+// ── Bus rate (v37, the 'B' command) ──────────────────────────────────────────
+// The rates a v5 board takes; a v4 board's SoftwareSerial stays at 9600.  The
+// EEPROM holds an index into this list.  BUS_TRIAL_MS is how long a new rate
+// waits for a frame that confirms it before going back.  A module drops back to
+// 9600 when the gateway is plainly talking at another rate: framing errors have
+// been arriving for FERR_SUSTAIN_MS with no clean line (a terminated line of 3+
+// bytes without one) since the first, the latest no more than FERR_RECENT_MS
+// ago, and the framing-error score (+4 per byte with a framing error, -1 per
+// clean byte, capped at 255) is at least FERR_FALLBACK_SCORE.  A collision
+// between two replies also makes framing errors, but the frames around it
+// arrive clean; a short exchange at another rate (a gateway retrying one
+// module) is over before FERR_SUSTAIN_MS.
+#if SF_BOARD == 5
+const uint32_t BUS_RATES[] = { 9600, 19200, 38400, 57600, 115200 };
+#else
+const uint32_t BUS_RATES[] = { 9600 };
+#endif
+const uint8_t       BUS_RATE_COUNT      = sizeof(BUS_RATES) / sizeof(BUS_RATES[0]);
+const unsigned long BUS_TRIAL_MS        = 10000UL;
+const uint8_t       FERR_FALLBACK_SCORE = 128;
+const unsigned long FERR_SUSTAIN_MS     = 2000UL;
+const unsigned long FERR_RECENT_MS      = 500UL;
 
 // ── Carrier sense (ms) ────────────────────────────────────────────────────────
 // An advertisement or a staggered broadcast reply is only transmitted once the
@@ -677,6 +730,9 @@ const int ADDR_HALL_ACTIVE = 140;
 //   142..205   flap char set (MAX_FLAPS bytes; 0xFF in byte 0 = use default set)
 const int ADDR_FLAP_COUNT  = 141;        // 1 byte
 const int ADDR_FLAP_CHARS  = 142;        // MAX_FLAPS bytes (142..142+MAX_FLAPS-1)
+// Bus rate (v37, 'B'): an index into BUS_RATES; 0xFF or out of range = 9600.
+// Not touched by 'F' or a restore: like the ID, it is how the module is reached.
+const int ADDR_BUS_RATE    = 206;        // 1 byte
 
 // ── Runtime-configurable flap set (the 'N' command) ───────────────────────────
 // flapCount        ACTIVE number of physical flaps.  Drives the valid index
@@ -864,10 +920,33 @@ SoftwareSerial rs485(RS485_RX, RS485_TX);
 static uint8_t          busRing[128];
 static volatile uint8_t busHead, busTail;    // ISR writes busHead, the firmware busTail
 static volatile bool    busOverflow;
+// Rate mismatch detection (v37, see BUS_RATES): the framing-error score, a flag
+// raised on each framing error, and one raised when a line of at least 3 bytes
+// ends ('\n' or '\r') with no framing error in it; busRateWatch() reads them.
+// Not kept while this module transmits (busSending): with the receiver's output
+// off, RX may pick up anything.
+static volatile uint8_t ferrScore;
+static volatile bool    ferrSeen;
+static volatile bool    cleanLine;
+static volatile bool    busSending;
+static uint8_t          lineBytes;
+static bool             lineFerr;
 
 ISR(USART0_RXC_vect) {
   uint8_t err = USART0.RXDATAH;             // read before RXDATAL
   uint8_t c = USART0.RXDATAL;
+  if (!busSending) {
+    if (err & USART_FERR_bm) {
+      lineFerr = true; ferrSeen = true;
+      ferrScore = ferrScore > 251 ? 255 : ferrScore + 4;
+    } else {
+      if (ferrScore) ferrScore--;
+      if (c == '\n' || c == '\r') {
+        if (!lineFerr && lineBytes >= 3) cleanLine = true;
+        lineFerr = false; lineBytes = 0;
+      } else if (lineBytes < 255) lineBytes++;
+    }
+  }
   uint8_t next = (busHead + 1) & 127;
   if (err & USART_BUFOVF_bm) busOverflow = true;   // the USART itself lost a byte
   if (next == busTail) { busOverflow = true; return; }
@@ -881,11 +960,19 @@ public:
     PORTMUX.CTRLB |= PORTMUX_USART0_ALTERNATE_gc;   // PA1-PA4; the default pins are the motor
     VPORTA.OUT |= PIN1_bm;                          // TX idles high, before it becomes an output
     VPORTA.DIR |= PIN1_bm | PIN4_bm;                // TX, and DE (low: listening; R3 holds it there)
-    uint16_t b = (uint16_t)((4UL * F_CPU + baud / 2) / baud);   // 64 x f / (16 x baud)
-    b += (int32_t)b * (int8_t)SIGROW.OSC20ERR3V / 1024;          // factory oscillator error at 3 V
-    USART0.BAUD = b;
     USART0.CTRLC = USART_CHSIZE_8BIT_gc;            // async 8N1
     USART0.CTRLA = USART_RXCIE_bm | USART_RS485_EXT_gc;
+    setBaud(baud);
+  }
+  // Change the rate.  Never called mid-transmission (replies are synchronous).
+  // Turning the receiver off and on drops a byte half-received at the old rate,
+  // and the mismatch detection starts over.
+  void setBaud(uint32_t baud) {
+    uint16_t b = (uint16_t)((4UL * F_CPU + baud / 2) / baud);   // 64 x f / (16 x baud)
+    b += (int32_t)b * (int8_t)SIGROW.OSC20ERR3V / 1024;          // factory oscillator error at 3 V
+    USART0.CTRLB = 0;
+    USART0.BAUD = b;
+    ferrScore = 0; lineFerr = false; lineBytes = 0;
     USART0.CTRLB = USART_RXEN_bm | USART_TXEN_bm;
   }
   int available() { return (uint8_t)(busHead - busTail) & 127; }
@@ -1090,8 +1177,11 @@ void schedulePendingReply(PendingReply type, bool isBroadcast) {
     //
     // The slot WIDTH depends on the reply type: the combined 'A' dump frame is
     // an order of magnitude longer than a version frame, so it needs a much
-    // wider slot to avoid adjacent frames overlapping.
-    unsigned long slotWidth = (type == REPLY_ALL) ? REPLY_ALL_SLOT_MS : REPLY_SLOT_MS;
+    // wider slot to avoid adjacent frames overlapping.  Both shrink at a bus
+    // rate above 9600 (v37, busSlotMs()).
+    unsigned long slotWidth = (type == REPLY_ALL)
+        ? busSlotMs(REPLY_ALL_SLOT_MS, REPLY_ALL_SLOT_MARGIN_MS)
+        : busSlotMs(REPLY_SLOT_MS, REPLY_SLOT_MARGIN_MS);
     unsigned long slot = REPLY_LEADIN_MS +
                          (unsigned long)(moduleId - replyRangeLo) * slotWidth;
     pendingReplyTime = millis() + slot;
@@ -1148,6 +1238,30 @@ uint16_t rxOverflows = 0;
 uint16_t bcastSent   = 0;
 uint16_t bcastLate   = 0;
 uint16_t crcErrors   = 0;
+
+// ── Bus rate (v37, the 'B' command; see BUS_RATES) ───────────────────────────
+// busRate       index into BUS_RATES of the rate in use (always 0 on v4)
+// busRateSaved  the rate in EEPROM: what a trial goes back to
+// busTrial      a new rate is waiting for a frame that confirms it, until
+//               busTrialEnds
+// busCmdBroadcast  the 'B' being parsed came as a broadcast (no reply)
+uint8_t       busRate         = 0;
+uint8_t       busRateSaved    = 0;
+bool          busTrial        = false;
+unsigned long busTrialEnds    = 0;
+bool          busCmdBroadcast = false;
+#if SF_BOARD == 5
+// Framing errors without a clean line since (see BUS_RATES): when the first
+// came (ferrStart, valid while ferrRun) and when the latest did.
+bool          ferrRun         = false;
+unsigned long ferrStart       = 0;
+unsigned long ferrLast        = 0;
+#endif
+
+// A broadcast reply slot at the rate in use (see REPLY_SLOT_MARGIN_MS).
+unsigned long busSlotMs(unsigned long at9600, unsigned long margin) {
+  return margin + (at9600 - margin) * 9600UL / BUS_RATES[busRate];
+}
 
 // Abandon whatever frame is in progress, checksummed or not: clear every
 // accumulator and return to state 0.  Shared by the RX overflow guard and the
@@ -1298,6 +1412,8 @@ void txBegin() {
   wdt_reset();
 #if SF_BOARD == 4
   digitalWrite(RS485_DE, HIGH);
+#else
+  busSending = true;               // not counted by the rate-mismatch detection
 #endif
   delayMicroseconds(200);          // driver-enable settle before the start bit (v5: same pacing)
 }
@@ -1310,6 +1426,9 @@ void txEnd() {
   digitalWrite(RS485_DE, LOW);
 #endif
   while (rs485.available()) rs485.read();   // discard self-echo
+#if SF_BOARD == 5
+  lineFerr = false; lineBytes = 0; busSending = false;
+#endif
   // If the ring overflowed while the handler now replying was busy (or loop()
   // was still consuming pre-gap bytes), that drain just threw away the head of
   // a cut frame — so skip its spliced tail up to the next terminator.
@@ -2002,6 +2121,8 @@ void hallSelfTest() {
 //                 while the module is busy (moving, self-testing, writing EEPROM).
 //   --- appended in v35 -----------------------------------------------------
 //     blVersion   the bootloader's version (BUS-UPDATE.md), 0 if none
+//   --- appended in v37 -----------------------------------------------------
+//     busRate     the bus rate in use, in baud ('B')
 void reportDiagnostics() {
   uint16_t vcc = readVccMillivolts();
   uint8_t  eeOk = eepromHealthOk() ? 1 : 0;
@@ -2016,7 +2137,8 @@ void reportDiagnostics() {
   n = appendNum(workBuf, n, bcastSent, ':');
   n = appendNum(workBuf, n, bcastLate, ':');
   n = appendNum(workBuf, n, crcErrors, ':');
-  sendReply(appendNum(workBuf, n, bootloaderVersion()));
+  n = appendNum(workBuf, n, bootloaderVersion(), ':');
+  sendReply(appendNum(workBuf, n, BUS_RATES[busRate]));
 }
 
 // Restart into the bootloader and have it wait for a firmware update
@@ -2032,6 +2154,83 @@ void enterBootloader() {
 uint8_t bootloaderVersion() {
   const volatile uint8_t *sig = (const volatile uint8_t *)(MAPPED_PROGMEM_START + BOOTLOADER_SIGNATURE_AT);
   return sig[0] == 'S' && sig[1] == 'F' && sig[2] == 'B' ? sig[3] : 0;
+}
+
+// ==========================================
+//        BUS RATE  ('B', v37)
+// ==========================================
+// A v5 board can run the bus faster than 9600.  A new rate is only kept once
+// the gateway has been heard at it (a trial, confirmed by any frame for this
+// module), and a module that hears the gateway at another rate drops back to
+// 9600: whatever happens, the gateway can find every module at its saved rate
+// or at 9600.  The bootloader always runs at 9600.  A v4 board answers 'B' with
+// 9600 and never changes.
+
+#if SF_BOARD == 5
+// Start using BUS_RATES[idx] (not saved).
+static void useBusRate(uint8_t idx) {
+  busRate = idx;
+  rs485.setBaud(BUS_RATES[idx]);
+  ferrRun = false;                 // the mismatch detection starts over
+}
+#endif
+
+// m<id>B[<rate>] / m*B<rate>, on its terminator.  want = 0 asks for the rate.
+// The reply (direct only) gives the rate the module listens at from now on, and
+// goes out at the old one.  A rate not on the list, or any rate on a v4, leaves
+// things as they are.
+void busRateCommand(long want) {
+  uint8_t idx = busRate;
+  for (uint8_t i = 0; i < BUS_RATE_COUNT; i++)
+    if ((long)BUS_RATES[i] == want) idx = i;
+  if (!busCmdBroadcast) {
+    int n = replyHead("B:");
+    sendReply(appendNum(workBuf, n, BUS_RATES[idx]));
+  }
+#if SF_BOARD == 5
+  if (idx != busRate) {
+    useBusRate(idx);
+    busTrial = true;
+    busTrialEnds = millis() + BUS_TRIAL_MS;
+  }
+#endif
+}
+
+// A frame for this module arrived (parser state 1): during a trial that proves
+// the gateway uses the new rate, so keep it.
+void busRateConfirm() {
+  if (!busTrial) return;
+  busTrial = false;
+  busRateSaved = busRate;
+  eepromUpdateByte(ADDR_BUS_RATE, busRate);
+}
+
+// From loop(), after the received bytes: end a trial nobody confirmed, and drop
+// back to 9600 when the gateway is plainly at another rate (see BUS_RATES).
+void busRateWatch() {
+#if SF_BOARD == 5
+  unsigned long now = millis();
+  if (cleanLine) { cleanLine = false; ferrRun = false; }
+  if (ferrSeen) {
+    ferrSeen = false;
+    ferrLast = now;
+    if (!ferrRun) { ferrRun = true; ferrStart = now; }
+  }
+  if (busTrial) {
+    if ((long)(now - busTrialEnds) >= 0) {
+      busTrial = false;
+      useBusRate(busRateSaved);
+    }
+  } else if (busRate != 0 && ferrRun && ferrScore >= FERR_FALLBACK_SCORE &&
+             now - ferrStart >= FERR_SUSTAIN_MS && now - ferrLast <= FERR_RECENT_MS) {
+    useBusRate(0);
+    busRateSaved = 0;
+    eepromUpdateByte(ADDR_BUS_RATE, 0);
+    while (rs485.available()) rs485.read();   // what came in at the wrong rate
+    resetParser();
+    rxDiscard = false; rxCut = 0;
+  }
+#endif
 }
 
 // ==========================================
@@ -2275,7 +2474,13 @@ void setup() {
 
   readSerialNumber();
   seedRandom();
-  rs485.begin(9600);
+#if SF_BOARD == 5
+  // The saved bus rate (v37, 'B'); anything not on the list is 9600.
+  busRate = EEPROM.read(ADDR_BUS_RATE);
+  if (busRate >= BUS_RATE_COUNT) busRate = 0;
+  busRateSaved = busRate;
+#endif
+  rs485.begin(BUS_RATES[busRate]);
 
   // ── EEPROM load / migrate / init ──────────────────────────────────────────
   // The physical EEPROM field layout has been identical since v6.
@@ -2326,6 +2531,11 @@ void setup() {
     // the compile-time defaults until the operator configures it via 'N'.
     eepromUpdateByte(ADDR_FLAP_COUNT, 0xFF);
     eepromUpdateByte(ADDR_FLAP_CHARS, 0xFF);
+#if SF_BOARD == 5
+    // And the bus rate to 9600: the byte read above was not written by v37.
+    eepromUpdateByte(ADDR_BUS_RATE, 0xFF);
+    if (busRate) { busRate = busRateSaved = 0; rs485.setBaud(BUS_RATES[0]); }
+#endif
     eepromUpdateByte(ADDR_INIT, EEPROM_MAGIC);   // commit: everything above is in place
   }
 
@@ -2435,6 +2645,7 @@ void setup() {
 // parseState 23 : direct 'M' — optional revolution-count digits (m<id>M<n>)
 // parseState 24 : direct 'N' — flap config: <count> ':' <chars>
 // parseState 25 : 'N' prov — serial number ':' <count> ':' <chars> (config by SN)
+// parseState 26 : 'B' cmd  — optional bus rate digits (v37)
 
 // One received byte through the command parser (the state list above).
 void parseByte(char c) {
@@ -2464,6 +2675,10 @@ void parseByte(char c) {
         // Pause advertisements briefly on ANY broadcast so an unprovisioned
         // module doesn't talk over an in-progress m*v reply sweep.
         if (idWildcard) suppressAdvUntil = millis() + 30000UL;
+
+        // A frame for this module (or for every module) confirms a bus rate on
+        // trial (v37, 'B'): the gateway is talking at it.
+        if (match || idProvision) busRateConfirm();
 
         if (idProvision) {
           // Provisioning commands: every module listens, SN check is inside.
@@ -2551,6 +2766,10 @@ void parseByte(char c) {
             case 'w': bufClear(numBuf, numLen); tempIndex = -1; parseState = 9; break;
             case 'i': bufClear(numBuf, numLen); parseState = 10; break;
             case 'a': bufClear(numBuf, numLen); parseState = 11; break;
+            case 'B':
+              // Bus rate (v37): m<id>B[<rate>] / m*B<rate>.  Digits in state 26.
+              bufClear(numBuf, numLen); busCmdBroadcast = idWildcard; parseState = 26;
+              break;
             case 'N':
               // Configure the flap set: m<id>N<count>:<chars>
               // Both parts optional (count before ':', chars after).  Applies
@@ -2803,6 +3022,14 @@ void parseByte(char c) {
       }
       break;
 
+    // ── State 26: 'B' bus rate (v37) ───────────────────────────────────
+    // Optional digits; on the terminator (or 50 ms of silence) set or report
+    // the rate (busRateCommand).
+    case 26:
+      if (isDigit(c)) { bufAppend(numBuf, numLen, NUMBUF_MAX, c); break; }
+      busRateCommand(bufToLong(numBuf, numLen));
+      bufClear(numBuf, numLen); parseState = 0; break;
+
     // ── State 24: 'N' configure flap count + char set ─────────────────
     // Form: m<id>N<count>:<chars>   (count and chars both optional)
     //   - before the FIRST ':' → digits accumulate as the flap count
@@ -3004,11 +3231,13 @@ void loop() {
       }
     } else if (millis() - lastSerialTime > 50 &&
                (crcLen || (parseState >= 5 && parseState <= 12) ||
-                parseState == 18 || parseState == 23 || parseState == 24)) {
+                parseState == 18 || parseState == 23 || parseState == 24 ||
+                parseState == 26)) {
       // ── Idle timeout: end a frame that came without a terminator ───────
       // The numeric commands (5-12), the broadcast range (18), the 'M' count
-      // (23) and the 'N' flap set (24) all act on their terminator, and so is
-      // a checksummed frame checked on its terminator.  Within a frame bytes
+      // (23), the 'N' flap set (24) and the 'B' rate (26) all act on their
+      // terminator, and so is a checksummed frame checked on its terminator.
+      // Within a frame bytes
       // arrive ~1 ms apart, so 50 ms of silence means the frame truly ended:
       // run exactly the terminator path, as if '\n' had arrived.  (Before v33
       // each of these was a hand-copied twin of its handler.)
@@ -3038,6 +3267,9 @@ void loop() {
   // A spliced tail is contiguous, so RX_RESYNC_GAP_MS without a byte means it
   // is over and whatever arrives next is a fresh frame (see RX_RESYNC_GAP_MS).
   if (rxDiscard && idle > RX_RESYNC_GAP_MS) rxDiscard = false;
+
+  // ── Bus rate: trial timeout, and the drop back to 9600 (v37, 'B') ────────
+  busRateWatch();
 
   // ── Timeout: catch-all — abandon ANY parser state left idle for 200 ms ────
   // The states that APPLY something on idle were already given their
